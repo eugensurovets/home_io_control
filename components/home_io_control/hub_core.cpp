@@ -1069,6 +1069,15 @@ void IOHomeControlComponent::dump_bridle_config_() {
 
 void IOHomeControlComponent::dump_config() {
   ESP_LOGCONFIG(detail::TAG, "IO-Homecontrol:");
+#ifdef IOHOME_PASSIVE_MONITOR
+  ESP_LOGCONFIG(detail::TAG, "  Mode: PASSIVE MONITOR (RX only; every radio TX path is blocked)");
+#endif
+#ifdef IOHOME_REMOTE_MODEM
+  ESP_LOGCONFIG(detail::TAG, "  Mode: REMOTE MODEM (passive scan; explicit Mac-directed TX only)");
+#endif
+#ifdef IOHOME_ALFEA_TRANSACTIONAL
+  ESP_LOGCONFIG(detail::TAG, "  Mode: ALFEA TRANSACTIONAL (typed transfers; Lab gated)");
+#endif
   ESP_LOGCONFIG(detail::TAG, "  Node ID: %s", this->node_id_str_.c_str());
   ESP_LOGCONFIG(detail::TAG, "  Radio: %s", this->radio_type_.c_str());
 #ifdef IOHOME_BRIDLE
@@ -1152,6 +1161,353 @@ void IOHomeControlComponent::dump_config() {
   this->dump_lr1121_firmware_update_debug_();
 #endif
 }
+
+#if defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+const char *IOHomeControlComponent::remote_modem_session_outcome_name(RemoteModemSessionOutcome outcome) {
+  switch (outcome) {
+    case RemoteModemSessionOutcome::COMPLETED:
+      return "completed";
+    case RemoteModemSessionOutcome::INVALID_PLAN:
+      return "invalid_plan";
+    case RemoteModemSessionOutcome::RADIO_FAILURE:
+      return "radio_failure";
+    case RemoteModemSessionOutcome::STEP_TIMEOUT:
+      return "step_timeout";
+    case RemoteModemSessionOutcome::BUSY:
+      return "busy";
+    case RemoteModemSessionOutcome::AUTH_REQUIRED:
+      return "auth_required";
+  }
+  return "unknown";
+}
+
+TxResult IOHomeControlComponent::remote_modem_send(const uint8_t *frame, size_t frame_len, uint32_t frequency,
+                                                   uint16_t preamble) {
+  if (!this->alfea_session_owner_.try_acquire())
+    return TxResult::failed();
+  struct SessionRelease {
+    alfea::SessionOwner &owner;
+    ~SessionRelease() { owner.release(); }
+  } release{this->alfea_session_owner_};
+  if (this->radio_ == nullptr || this->radio_->is_failed())
+    return TxResult::failed();
+  IoFrame parsed;
+  if (frame == nullptr || frame_len > FRAME_MAX_WIRE_SIZE || !parse(frame, frame_len, parsed))
+    return TxResult::failed();
+  if ((frequency != FREQ_CH1 && frequency != FREQ_CH2 && frequency != FREQ_CH3) || preamble < 8 || preamble > 4096)
+    return TxResult::failed();
+  RadioTxConfig config{.freq_hz = frequency, .preamble_len = preamble};
+  const TxResult result = this->radio_->send_packet(frame, static_cast<uint8_t>(frame_len), config);
+  this->radio_test_mode_ = false;
+  this->radio_->set_mode_rx();
+  return result;
+}
+
+IOHomeControlComponent::RemoteModemSessionResult IOHomeControlComponent::remote_modem_session(
+    const uint8_t *plan, size_t plan_len) {
+  RemoteModemSessionResult result;
+  if (!this->alfea_session_owner_.try_acquire()) {
+    result.outcome = RemoteModemSessionOutcome::BUSY;
+    return result;
+  }
+  struct SessionRelease {
+    alfea::SessionOwner &owner;
+    ~SessionRelease() { owner.release(); }
+  } release{this->alfea_session_owner_};
+  if (this->radio_ == nullptr || this->radio_->is_failed()) {
+    result.outcome = RemoteModemSessionOutcome::RADIO_FAILURE;
+    return result;
+  }
+
+  // Binary plan v2. All multibyte integers are big-endian.
+  // Header: version:u8, frequency:u32, step_count:u8.
+  // Step: delay_ms:u16, preamble:u16, timeout_ms:u16, tx_len:u8, tx[tx_len],
+  //       response_len:u8, match_count:u8, matches[offset:u8, kind:u8, operand:u8],
+  //       capture_count:u8, captures[slot:u8, response_offset:u8],
+  //       patch_count:u8, patches[tx_offset:u8, slot:u8], repeat_mode:u8.
+  // Repeat mode 1 adds: length_hi_slot:u8, length_lo_slot:u8, divisor:u8,
+  //       counter_tx_offset:u8, counter_response_offset:u8, collect_response_offset:u8,
+  //       max_iterations:u8. It requests ceil(length/divisor) blocks counting down to one,
+  //       checks the echoed counter and concatenates response bytes after collect_response_offset.
+  // Match kind 0 compares a literal operand; kind 1 compares a previously captured slot.
+  struct Match {
+    uint8_t offset;
+    uint8_t kind;
+    uint8_t operand;
+  };
+  struct Capture {
+    uint8_t slot;
+    uint8_t offset;
+  };
+  struct Patch {
+    uint8_t offset;
+    uint8_t slot;
+  };
+  struct Step {
+    uint16_t delay_ms;
+    uint16_t preamble;
+    uint16_t timeout_ms;
+    uint8_t tx_len;
+    uint8_t tx[FRAME_MAX_WIRE_SIZE];
+    uint8_t response_len;
+    uint8_t match_count;
+    Match matches[16];
+    uint8_t capture_count;
+    Capture captures[8];
+    uint8_t patch_count;
+    Patch patches[8];
+    uint8_t repeat_mode;
+    uint8_t length_hi_slot;
+    uint8_t length_lo_slot;
+    uint8_t divisor;
+    uint8_t counter_tx_offset;
+    uint8_t counter_response_offset;
+    uint8_t collect_response_offset;
+    uint8_t max_iterations;
+  };
+
+  if (plan == nullptr || plan_len < 6 || plan_len > 512)
+    return result;
+  size_t cursor = 0;
+  auto take8 = [&](uint8_t &out) {
+    if (cursor >= plan_len)
+      return false;
+    out = plan[cursor++];
+    return true;
+  };
+  auto take16 = [&](uint16_t &out) {
+    uint8_t hi{}, lo{};
+    if (!take8(hi) || !take8(lo))
+      return false;
+    out = (static_cast<uint16_t>(hi) << 8) | lo;
+    return true;
+  };
+  auto take32 = [&](uint32_t &out) {
+    uint8_t bytes[4]{};
+    if (!take8(bytes[0]) || !take8(bytes[1]) || !take8(bytes[2]) || !take8(bytes[3]))
+      return false;
+    out = (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
+          (static_cast<uint32_t>(bytes[2]) << 8) | bytes[3];
+    return true;
+  };
+
+  uint8_t version{}, step_count{};
+  uint32_t frequency{};
+  if (!take8(version) || version != 2 || !take32(frequency) || !take8(step_count) || step_count == 0 ||
+      step_count > REMOTE_MODEM_SESSION_MAX_STEPS ||
+      (frequency != FREQ_CH1 && frequency != FREQ_CH2 && frequency != FREQ_CH3))
+    return result;
+
+  // A twelve-step plan is intentionally allowed for multi-block table writes. Keeping the
+  // maximum-sized array on the ESPHome API task stack can overflow that task even when the
+  // submitted plan contains only a few steps, so allocate exactly the submitted count.
+  std::vector<Step> steps(step_count);
+  uint32_t maximum_duration_ms = 0;
+  for (uint8_t index = 0; index < step_count; ++index) {
+    Step &step = steps[index];
+    if (!take16(step.delay_ms) || !take16(step.preamble) || !take16(step.timeout_ms) || !take8(step.tx_len) ||
+        step.delay_ms > 1000 || step.preamble < 8 || step.preamble > 4096 || step.timeout_ms < 10 ||
+        step.timeout_ms > 1000 || step.tx_len < FRAME_MIN_SIZE || step.tx_len > FRAME_MAX_WIRE_SIZE ||
+        cursor + step.tx_len > plan_len)
+      return result;
+    memcpy(step.tx, plan + cursor, step.tx_len);
+    cursor += step.tx_len;
+    if (!take8(step.response_len) ||
+        (step.response_len != 0 && step.response_len < FRAME_MIN_SIZE) ||
+        step.response_len > FRAME_MAX_WIRE_SIZE || !take8(step.match_count) || step.match_count > 16)
+      return result;
+    const uint8_t response_bound = step.response_len == 0 ? FRAME_MAX_WIRE_SIZE : step.response_len;
+    for (uint8_t match_index = 0; match_index < step.match_count; ++match_index) {
+      Match &match = step.matches[match_index];
+      if (!take8(match.offset) || !take8(match.kind) || !take8(match.operand) ||
+          match.offset >= response_bound || match.kind > 1 || (match.kind == 1 && match.operand >= 16))
+        return result;
+    }
+    if (!take8(step.capture_count) || step.capture_count > 8)
+      return result;
+    for (uint8_t capture_index = 0; capture_index < step.capture_count; ++capture_index) {
+      Capture &capture = step.captures[capture_index];
+      if (!take8(capture.slot) || !take8(capture.offset) || capture.slot >= 16 ||
+          capture.offset >= response_bound)
+        return result;
+    }
+    if (!take8(step.patch_count) || step.patch_count > 8)
+      return result;
+    for (uint8_t patch_index = 0; patch_index < step.patch_count; ++patch_index) {
+      Patch &patch = step.patches[patch_index];
+      if (!take8(patch.offset) || !take8(patch.slot) || patch.offset >= step.tx_len || patch.slot >= 16)
+        return result;
+    }
+    if (!take8(step.repeat_mode) || step.repeat_mode > 1)
+      return result;
+    uint8_t execution_count = 1;
+    if (step.repeat_mode == 1) {
+      if (!take8(step.length_hi_slot) || !take8(step.length_lo_slot) || !take8(step.divisor) ||
+          !take8(step.counter_tx_offset) || !take8(step.counter_response_offset) ||
+          !take8(step.collect_response_offset) || !take8(step.max_iterations) ||
+          step.length_hi_slot >= 16 || step.length_lo_slot >= 16 || step.divisor == 0 ||
+          step.counter_tx_offset + 1 >= step.tx_len || step.counter_response_offset + 1 >= response_bound ||
+          step.collect_response_offset >= response_bound || step.max_iterations == 0 || step.max_iterations > 16)
+        return result;
+      execution_count = step.max_iterations;
+    }
+    IoFrame parsed;
+    if (!parse(step.tx, step.tx_len, parsed))
+      return result;
+    maximum_duration_ms += execution_count * (step.delay_ms + step.timeout_ms);
+  }
+  if (cursor != plan_len || maximum_duration_ms > 5000)
+    return result;
+
+  // Mutate the one result object in place. Returning this relatively large structure through
+  // with_busy_ used to create extra full-size stack temporaries in the ESPHome API task.
+  this->with_busy_([&]() {
+    uint8_t slots[16]{};
+    bool slot_available[16]{};
+    this->radio_test_mode_ = true;
+    this->radio_->change_frequency(frequency);
+    this->radio_->set_mode_rx();
+
+    for (uint8_t index = 0; index < step_count; ++index) {
+      Step &step = steps[index];
+      result.failed_step = index;
+      uint16_t repeat_counter = 0;
+      uint16_t expected_data_len = 0;
+      uint8_t executions = 1;
+      if (step.repeat_mode == 1) {
+        if (!slot_available[step.length_hi_slot] || !slot_available[step.length_lo_slot]) {
+          result.outcome = RemoteModemSessionOutcome::INVALID_PLAN;
+          return;
+        }
+        expected_data_len = (static_cast<uint16_t>(slots[step.length_hi_slot]) << 8) | slots[step.length_lo_slot];
+        repeat_counter = static_cast<uint16_t>((expected_data_len + step.divisor - 1) / step.divisor);
+        if (expected_data_len == 0 || expected_data_len > REMOTE_MODEM_SESSION_MAX_DATA || repeat_counter == 0 ||
+            repeat_counter > step.max_iterations) {
+          result.outcome = RemoteModemSessionOutcome::INVALID_PLAN;
+          return;
+        }
+        executions = static_cast<uint8_t>(repeat_counter);
+      }
+      const uint16_t data_start = result.data_len;
+
+      for (uint8_t execution = 0; execution < executions; ++execution) {
+        for (uint8_t patch_index = 0; patch_index < step.patch_count; ++patch_index) {
+          const Patch &patch = step.patches[patch_index];
+          if (!slot_available[patch.slot]) {
+            result.outcome = RemoteModemSessionOutcome::INVALID_PLAN;
+            return;
+          }
+          step.tx[patch.offset] = slots[patch.slot];
+        }
+        if (step.repeat_mode == 1) {
+          step.tx[step.counter_tx_offset] = static_cast<uint8_t>(repeat_counter >> 8);
+          step.tx[step.counter_tx_offset + 1] = static_cast<uint8_t>(repeat_counter);
+        }
+        IoFrame outgoing;
+        if (!parse(step.tx, step.tx_len, outgoing)) {
+          result.outcome = RemoteModemSessionOutcome::INVALID_PLAN;
+          return;
+        }
+        const uint32_t delay_started = millis();
+        while (millis() - delay_started < step.delay_ms) {
+          App.feed_wdt();
+          delay(1);
+        }
+        RadioTxConfig config;
+        config.freq_hz = frequency;
+        config.preamble_len = step.preamble;
+        if (!this->radio_->send_packet(step.tx, step.tx_len, config).sent()) {
+          result.outcome = RemoteModemSessionOutcome::RADIO_FAILURE;
+          return;
+        }
+
+        bool matched = false;
+        const uint32_t wait_started = millis();
+        while (millis() - wait_started < step.timeout_ms) {
+          App.feed_wdt();
+          RadioRxPacket packet{};
+          if (!this->radio_->check_for_packet(packet)) {
+            delay(1);
+            continue;
+          }
+          IoFrame candidate;
+          if (!parse(packet.data, packet.len, candidate))
+            continue;
+          detail::log_component_capture(this->radio_, "modem_session_rx", packet.data, packet.len, &candidate);
+          if (candidate.cmd == CMD_CHALLENGE_REQ &&
+              memcmp(candidate.src, outgoing.dst, NODE_ID_SIZE) == 0 &&
+              memcmp(candidate.dst, outgoing.src, NODE_ID_SIZE) == 0) {
+            result.outcome = RemoteModemSessionOutcome::AUTH_REQUIRED;
+            return;
+          }
+          if (step.response_len != 0 && packet.len != step.response_len)
+            continue;
+          bool conditions_hold = true;
+          for (uint8_t match_index = 0; match_index < step.match_count; ++match_index) {
+            const Match &match = step.matches[match_index];
+            const uint8_t expected = match.kind == 0 ? match.operand : slots[match.operand];
+            if (match.offset >= packet.len || (match.kind == 1 && !slot_available[match.operand]) ||
+                packet.data[match.offset] != expected) {
+              conditions_hold = false;
+              break;
+            }
+          }
+          if (step.repeat_mode == 1 &&
+              (step.counter_response_offset + 1 >= packet.len ||
+               packet.data[step.counter_response_offset] != static_cast<uint8_t>(repeat_counter >> 8) ||
+               packet.data[step.counter_response_offset + 1] != static_cast<uint8_t>(repeat_counter)))
+            conditions_hold = false;
+          if (!conditions_hold)
+            continue;
+          bool captures_fit = true;
+          for (uint8_t capture_index = 0; capture_index < step.capture_count; ++capture_index)
+            captures_fit = captures_fit && step.captures[capture_index].offset < packet.len;
+          if (!captures_fit || (step.repeat_mode == 1 && step.collect_response_offset > packet.len))
+            continue;
+          result.reply_len[index] = packet.len;
+          memcpy(result.replies[index], packet.data, packet.len);
+          for (uint8_t capture_index = 0; capture_index < step.capture_count; ++capture_index) {
+            const Capture &capture = step.captures[capture_index];
+            slots[capture.slot] = packet.data[capture.offset];
+            slot_available[capture.slot] = true;
+          }
+          if (step.repeat_mode == 1) {
+            const uint8_t collected = packet.len - step.collect_response_offset;
+            if ((result.data_len - data_start) + collected > expected_data_len ||
+                result.data_len + collected > REMOTE_MODEM_SESSION_MAX_DATA) {
+              result.outcome = RemoteModemSessionOutcome::INVALID_PLAN;
+              return;
+            }
+            memcpy(result.data + result.data_len, packet.data + step.collect_response_offset, collected);
+            result.data_len += collected;
+          }
+          matched = true;
+          break;
+        }
+        if (!matched) {
+          result.outcome = RemoteModemSessionOutcome::STEP_TIMEOUT;
+          return;
+        }
+        if (step.repeat_mode == 1)
+          repeat_counter--;
+      }
+      if (step.repeat_mode == 1 &&
+          (repeat_counter != 0 || result.data_len - data_start != expected_data_len)) {
+        result.outcome = RemoteModemSessionOutcome::INVALID_PLAN;
+        return;
+      }
+      result.completed_steps = index + 1;
+    }
+    result.outcome = RemoteModemSessionOutcome::COMPLETED;
+    result.failed_step = step_count;
+  });
+  // Passive scan is the modem's fail-safe state and is not configurable by a session plan.
+  this->radio_test_mode_ = false;
+  this->radio_->set_mode_rx();
+  return result;
+}
+
+#endif
 
 void IOHomeControlComponent::dump_device_power_class_config_() {
   // Which devices count as low-power and why: a declared `low_power:` stands, otherwise the radio's band decides.

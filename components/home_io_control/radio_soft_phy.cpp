@@ -174,6 +174,14 @@ namespace {
 bool is_plausible_uart_frame(const IoFrame &frame, uint8_t candidate_len) {
   if (candidate_len < FRAME_MIN_SIZE)
     return false;
+#if defined(IOHOME_PASSIVE_MONITOR) || defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+  // A passive monitor never dispatches a recovered frame into protocol logic. CRC and the
+  // CTRL0-declared shape are therefore enough to retain commands that the active hub does not
+  // itself send or expect, including 0x46/0x48/0x4A requests exchanged by other controllers.
+  // The remote modem uses the same permissive receive path; its explicit Mac-directed TX action
+  // remains available because only IOHOME_PASSIVE_MONITOR blocks the radio drivers' TX methods.
+  return true;
+#endif
   if (is_known_io_command(frame.cmd))
     return true;
   return (frame.ctrl0 & CTRL0_PROTOCOL_1W) != 0;

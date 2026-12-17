@@ -539,6 +539,10 @@ bool SoftPhyDriverBase::check_for_packet(RadioRxPacket &packet) {
 // === Packet TX ===
 
 TxResult SoftPhyDriverBase::send_packet(const uint8_t *data, uint8_t len, const RadioTxConfig &tx_config) {
+#ifdef IOHOME_PASSIVE_MONITOR
+  ESP_LOGE("home_io_control.passive", "TX blocked by passive monitor build");
+  return TxResult::failed();
+#endif
   if (len == 0)
     return TxResult::failed();
   // Measured in RX, before standby: the check needs the receiver running on the TX channel.

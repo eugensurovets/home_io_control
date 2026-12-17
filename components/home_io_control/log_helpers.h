@@ -9,6 +9,7 @@
 
 #include "device_yaml_snippet.h"
 #include "log_frame.h"
+#include "proto_constants.h"
 #include "proto_crypto.h"
 #include "proto_frame.h"
 #include "proto_rssi.h"
@@ -116,6 +117,7 @@ inline std::string format_key_check_value(const uint8_t key[AES_KEY_SIZE]) {
 inline void log_component_capture(const RadioDriver *radio, const char *stage, const uint8_t *buf, uint8_t len,
                                   const IoFrame *frame = nullptr) {
   const RadioCaptureInfo &capture = radio->get_last_capture();
+  const std::string rssi = format_rssi_dbm(capture.rssi_or_unknown());
   char payload_hex[FRAME_LOG_HEX_BUFFER_SIZE];
   // Masks the 0x32 key-transfer payload exactly like log_frame() (log_frame.h) — this path is
   // separate from log_frame() and runs on every received frame, including a passively overheard
@@ -124,14 +126,64 @@ inline void log_component_capture(const RadioDriver *radio, const char *stage, c
   if (frame != nullptr) {
     ESP_LOGD("io_capture",
              "chip=%s phase=component stage=%s freq=%" PRIu32 " ts=%" PRIu32
-             " len=%u cmd=0x%02X src=%02X%02X%02X dst=%02X%02X%02X payload=%s",
-             radio->chip_name(), stage, radio->band().air_hz_of(capture.freq_hz), capture.timestamp_ms, len, frame->cmd,
-             frame->src[0], frame->src[1], frame->src[2], frame->dst[0], frame->dst[1], frame->dst[2], payload_hex);
+             " rssi=%s len=%u cmd=0x%02X src=%02X%02X%02X dst=%02X%02X%02X payload=%s",
+             radio->chip_name(), stage, radio->band().air_hz_of(capture.freq_hz), capture.timestamp_ms, rssi.c_str(),
+             len, frame->cmd, frame->src[0], frame->src[1], frame->src[2], frame->dst[0], frame->dst[1], frame->dst[2],
+             payload_hex);
     return;
   }
-  ESP_LOGD("io_capture", "chip=%s phase=component stage=%s freq=%" PRIu32 " ts=%" PRIu32 " len=%u payload=%s",
-           radio->chip_name(), stage, radio->band().air_hz_of(capture.freq_hz), capture.timestamp_ms, len, payload_hex);
+  ESP_LOGD("io_capture",
+           "chip=%s phase=component stage=%s freq=%" PRIu32 " ts=%" PRIu32 " rssi=%s len=%u payload=%s",
+           radio->chip_name(), stage, radio->band().air_hz_of(capture.freq_hz), capture.timestamp_ms, rssi.c_str(), len,
+           payload_hex);
 }
+
+#if defined(IOHOME_PASSIVE_MONITOR) || defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+/// Render the transfer protocol's fields without treating an overheard request as hub traffic.
+/// The generic io_capture line above remains the lossless record; these lines are the readable
+/// index used by the laboratory collector.
+inline void log_passive_transfer_frame(const RadioDriver *radio, const IoFrame &frame) {
+  const RadioCaptureInfo &capture = radio->get_last_capture();
+  const std::string rssi = format_rssi_dbm(capture.rssi_or_unknown());
+  const std::string src = node_id_to_string(frame.src);
+  const std::string dst = node_id_to_string(frame.dst);
+
+  if ((frame.cmd == CMD_TRANSFER_OPEN || frame.cmd == CMD_TRANSFER_WRITE_OPEN) && frame.data_len == 9) {
+    const uint16_t object_id = (static_cast<uint16_t>(frame.data[3]) << 8) | frame.data[4];
+    const uint16_t offset = (static_cast<uint16_t>(frame.data[5]) << 8) | frame.data[6];
+    const uint16_t length = (static_cast<uint16_t>(frame.data[7]) << 8) | frame.data[8];
+    ESP_LOGI("io_passive",
+             "transfer=%s src=%s dst=%s rssi=%s originator=0x%02X class=0x%02X object=0x%04X offset=0x%04X "
+             "length=%u",
+             frame.cmd == CMD_TRANSFER_OPEN ? "read_open" : "write_open", src.c_str(), dst.c_str(), rssi.c_str(),
+             frame.data[0], frame.data[1], object_id, offset, length);
+    return;
+  }
+
+  if ((frame.cmd == CMD_TRANSFER_OPEN_RESP || frame.cmd == CMD_TRANSFER_WRITE_OPEN_RESP) && frame.data_len == 4) {
+    const uint16_t length = (static_cast<uint16_t>(frame.data[2]) << 8) | frame.data[3];
+    ESP_LOGI("io_passive", "transfer=open_response src=%s dst=%s rssi=%s handle=0x%02X status=%u length=%u",
+             src.c_str(), dst.c_str(), rssi.c_str(), frame.data[0], frame.data[1], length);
+    return;
+  }
+
+  if ((frame.cmd == CMD_UNKNOWN4A_REQ || frame.cmd == CMD_UNKNOWN4A_RESP) && frame.data_len >= 3) {
+    const uint16_t chunk = (static_cast<uint16_t>(frame.data[1]) << 8) | frame.data[2];
+    const uint8_t value_len = frame.data_len - 3;
+    if (value_len == 2) {
+      const uint16_t value = (static_cast<uint16_t>(frame.data[3]) << 8) | frame.data[4];
+      ESP_LOGI("io_passive",
+               "transfer=%s src=%s dst=%s rssi=%s handle=0x%02X chunk=%u data_len=2 data_u16=%u scaled_0_1=%g",
+               frame.cmd == CMD_UNKNOWN4A_REQ ? "block_request" : "block_response", src.c_str(), dst.c_str(),
+               rssi.c_str(), frame.data[0], chunk, value, static_cast<double>(value) / 10.0);
+    } else {
+      ESP_LOGI("io_passive", "transfer=%s src=%s dst=%s rssi=%s handle=0x%02X chunk=%u data_len=%u",
+               frame.cmd == CMD_UNKNOWN4A_REQ ? "block_request" : "block_response", src.c_str(), dst.c_str(),
+               rssi.c_str(), frame.data[0], chunk, value_len);
+    }
+  }
+}
+#endif
 
 /// Pause after each line of a long report. A log line for a connected API client goes into the connection's send
 /// buffer, a few kilobytes, and ESPHome drops the line without a trace when the buffer is full. A report written at

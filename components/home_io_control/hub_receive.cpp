@@ -180,6 +180,23 @@ void IOHomeControlComponent::process_received_packet_(const RadioRxPacket &packe
 
   detail::log_component_capture(this->radio_, "parse_ok", packet.data, packet.len, &frame);
 
+#if defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+  if (this->alfea_frame_observer_)
+    this->alfea_frame_observer_(frame, millis());
+#endif
+
+#if defined(IOHOME_PASSIVE_MONITOR)
+  // Monitor/modem builds are RF taps unless an explicit modem TX action is invoked. Keep the
+  // decoded frame in the structured log but never authenticate it, update entities, answer it,
+  // or let it affect an active exchange. IOHOME_PASSIVE_MONITOR additionally blocks every radio
+  // TX path; IOHOME_REMOTE_MODEM deliberately leaves only the explicit custom API TX path open.
+  detail::log_passive_transfer_frame(this->radio_, frame);
+  return;
+#elif defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+  detail::log_passive_transfer_frame(this->radio_, frame);
+  return;
+#endif
+
   // A data-transport frame of another controller to or from a device of ours: a queued transfer read gives way.
   this->transfer_reader_.note_transfer_frame(frame, millis());
 

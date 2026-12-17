@@ -187,6 +187,10 @@ void RadioSX1276::configure_radio_() {
 // === Packet TX/RX ===
 
 TxResult RadioSX1276::send_packet(const uint8_t *data, uint8_t len, const RadioTxConfig &tx_config) {
+#ifdef IOHOME_PASSIVE_MONITOR
+  ESP_LOGE("home_io_control.passive", "TX blocked by passive monitor build");
+  return TxResult::failed();
+#endif
   if (len == 0 || len > RADIO_PACKET_BUFFER_SIZE)
     return TxResult::failed();
   // Measured in RX, before standby: the check needs the receiver running on the TX channel.

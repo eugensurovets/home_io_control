@@ -803,6 +803,10 @@ uint32_t RadioBridle::tx_air_time_us(uint8_t len, const RadioTxConfig &cfg) cons
 }
 
 TxResult RadioBridle::send_packet(const uint8_t *data, uint8_t len, const RadioTxConfig &tx_config) {
+#ifdef IOHOME_PASSIVE_MONITOR
+  ESP_LOGE("home_io_control.passive", "TX blocked by passive monitor build");
+  return TxResult::failed();
+#endif
   // A `tx` that was sent or refused for a busy channel leaves the radio in receive by its `then_rx`. Any other
   // refusal has changed nothing (spec §2.2): the radio listens or scans as before, and transmit_() has put the
   // driver's own state back. A lost link is configured again by its resync, and the next wait restores the receiver.

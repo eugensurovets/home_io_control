@@ -67,6 +67,7 @@
 #include "oneway_receiver.h"
 #include "overheard_frame_observer.h"
 #include "last_device_event.h"
+#include "alfea_radio_core.h"
 // lr1121_firmware_update_controller.h forward-declares FlashDecision / BootloaderUpgradePath /
 // Lr1121FirmwareUpdater so lr1121_firmware_decisions.h and radio_lr1121_firmware_updater.h are
 // NOT pulled into hub_core.h — that header weight stays in the collaborator's .cpp alone.
@@ -262,6 +263,57 @@ class IOHomeControlComponent : public Component,
 
   /// @brief Get the underlying radio driver (for diagnostics and test tooling).
   [[nodiscard]] RadioDriver *get_radio() const { return this->radio_; }
+
+#if defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+  static constexpr uint8_t REMOTE_MODEM_SESSION_MAX_STEPS = 12;
+  static constexpr uint16_t REMOTE_MODEM_SESSION_MAX_DATA = 256;
+
+  enum class RemoteModemSessionOutcome : uint8_t {
+    COMPLETED,
+    INVALID_PLAN,
+    RADIO_FAILURE,
+    STEP_TIMEOUT,
+    BUSY,
+    AUTH_REQUIRED,
+  };
+
+  struct RemoteModemSessionResult {
+    RemoteModemSessionOutcome outcome{RemoteModemSessionOutcome::INVALID_PLAN};
+    uint8_t completed_steps{0};
+    uint8_t failed_step{0};
+    uint8_t reply_len[REMOTE_MODEM_SESSION_MAX_STEPS]{};
+    uint8_t replies[REMOTE_MODEM_SESSION_MAX_STEPS][FRAME_MAX_WIRE_SIZE]{};
+    uint16_t data_len{0};
+    uint8_t data[REMOTE_MODEM_SESSION_MAX_DATA]{};
+  };
+
+  static const char *remote_modem_session_outcome_name(RemoteModemSessionOutcome outcome);
+
+  /// Execute a bounded radio-session plan supplied in full by the Mac. The board knows no
+  /// protocol workflow: it only applies captured-byte substitutions, transmits, matches replies,
+  /// captures response bytes and restores passive reception on every exit path.
+  RemoteModemSessionResult remote_modem_session(const uint8_t *plan, size_t plan_len);
+  [[nodiscard]] bool remote_radio_busy() const { return this->alfea_session_owner_.busy(); }
+  TxResult remote_modem_send(const uint8_t *frame, size_t frame_len, uint32_t frequency, uint16_t preamble);
+
+  /// Observe CRC-valid passive frames before the modem/transactional receive path returns.
+  void set_alfea_frame_observer(std::function<void(const IoFrame &, uint32_t)> observer) {
+    this->alfea_frame_observer_ = std::move(observer);
+  }
+
+  /// @brief Drain one packet while a remote-modem build has parked the normal hub loop.
+  ///
+  /// Fixed-frequency listening deliberately uses radio_test_mode_ to suppress automatic hopping.
+  /// Route the packet through the regular receive function so the structured capture, redaction,
+  /// permissive modem parsing and no-protocol-handling guarantee remain exactly the same as in scan mode.
+  void drain_remote_modem_packet() {
+    if (this->radio_ == nullptr)
+      return;
+    RadioRxPacket packet{};
+    if (this->radio_->check_for_packet(packet))
+      this->process_received_packet_(packet);
+  }
+#endif
 
   // --- YAML configuration setters (called by generated code) ---
   /// Set the radio reset pin.
@@ -1643,6 +1695,10 @@ class IOHomeControlComponent : public Component,
   /// millis() when the last pairing attempt ended; 0 before the first one (see queue_discover_and_pair()).
   uint32_t last_pairing_end_ms_{0};
   bool radio_test_mode_{false};  ///< When true, loop() is suspended for loopback testing.
+#if defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+  alfea::SessionOwner alfea_session_owner_{};
+  std::function<void(const IoFrame &, uint32_t)> alfea_frame_observer_{};
+#endif
   TuningConfig tuning_{};        ///< Runtime tuning overrides.
   DeviceRegistry registry_;
   /// Invoked once after every pairing attempt completes; see set_pairing_result_callback().

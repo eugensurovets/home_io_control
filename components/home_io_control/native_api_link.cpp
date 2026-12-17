@@ -183,6 +183,10 @@ class ManagementServiceDescriptor : public EncodeListAdapter<EncodeTakesScratch<
 bool NativeApiLink::available() { return true; }
 
 void NativeApiLink::register_actions() {
+#if defined(IOHOME_PULL_KEY_ONLY) || defined(IOHOME_REMOTE_MODEM) || defined(IOHOME_ALFEA_TRANSACTIONAL)
+  ESP_LOGI(detail::TAG, "Native API management actions disabled by restricted build mode");
+  return;
+#endif
 #if defined(USE_API_USER_DEFINED_ACTIONS) && defined(USE_API_CUSTOM_SERVICES)
   if (api::global_api_server == nullptr) {
     ESP_LOGW(detail::TAG, "Native API server not available, management actions will not be registered");
