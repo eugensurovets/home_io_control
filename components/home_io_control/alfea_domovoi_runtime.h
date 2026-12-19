@@ -39,6 +39,8 @@ class DomovoiRuntime {
   [[nodiscard]] bool recent_transaction_error(uint32_t now_ms) const;
 
   [[nodiscard]] bool status_led_enabled() const { return status_led_enabled_; }
+  [[nodiscard]] bool rotated() const { return rotated_; }
+  bool set_rotated(bool enabled);
   bool set_status_led_enabled(bool enabled);
 
   [[nodiscard]] IdentityState identity_state() const { return identity_state_; }
@@ -105,6 +107,7 @@ class DomovoiRuntime {
   ESPPreferenceObject identity_slots_[2]{};
   ESPPreferenceObject display_language_pref_{};
   ESPPreferenceObject status_led_pref_{};
+  ESPPreferenceObject rotation_pref_{};
   int8_t active_identity_slot_{-1};
   uint32_t active_generation_{0};
   LastTransaction last_transaction_{};
@@ -121,6 +124,7 @@ class DomovoiRuntime {
   uint8_t settings_selection_{0};
   uint32_t settings_last_activity_ms_{0};
   bool status_led_enabled_{true};
+  bool rotated_{false};
   bool setup_complete_{false};
   bool a59_seen_{false};
   bool pump_seen_{false};

@@ -26,6 +26,7 @@ constexpr uint8_t IDENTITY_VERSION = 1;
 constexpr uint32_t IDENTITY_SLOT_A_KEY = 0xA1FEA001;
 constexpr uint32_t IDENTITY_SLOT_B_KEY = 0xA1FEA002;
 constexpr uint32_t DISPLAY_LANGUAGE_KEY = 0xA1FEA010;
+constexpr uint32_t ROTATION_KEY = 0xA1FEA012;
 constexpr uint32_t STATUS_LED_KEY = 0xA1FEA011;
 constexpr uint32_t LAB_NONCE_LIFETIME_MS = 60000;
 constexpr uint32_t SETTINGS_TIMEOUT_MS = 30000;
@@ -71,6 +72,7 @@ void DomovoiRuntime::setup(IOHomeControlComponent *hub, const std::string &lab_k
   identity_slots_[0] = global_preferences->make_preference<IdentityRecord>(IDENTITY_SLOT_A_KEY);
   identity_slots_[1] = global_preferences->make_preference<IdentityRecord>(IDENTITY_SLOT_B_KEY);
   display_language_pref_ = global_preferences->make_preference<uint8_t>(DISPLAY_LANGUAGE_KEY);
+  rotation_pref_ = global_preferences->make_preference<uint8_t>(ROTATION_KEY);
   status_led_pref_ = global_preferences->make_preference<uint8_t>(STATUS_LED_KEY);
   load_identity_();
 
@@ -81,6 +83,8 @@ void DomovoiRuntime::setup(IOHomeControlComponent *hub, const std::string &lab_k
     display_language_ = DisplayLanguage::EN;
 
   uint8_t stored_led = 1;
+  uint8_t stored_rotation = 0;
+  rotated_ = rotation_pref_.load(&stored_rotation) && stored_rotation == 1;
   status_led_enabled_ = !status_led_pref_.load(&stored_led) || stored_led != 0;
   settings_open_ = false;
   a59_seen_ = false;
@@ -174,6 +178,17 @@ bool DomovoiRuntime::set_status_led_enabled(bool enabled) {
     return false;
   status_led_enabled_ = enabled;
   ESP_LOGI(TAG, "status LED=%s", enabled ? "on" : "off");
+  return true;
+}
+
+bool DomovoiRuntime::set_rotated(bool enabled) {
+  const uint8_t stored = enabled ? 1 : 0;
+  if (!rotation_pref_.save(&stored) || !global_preferences->sync()) {
+    ESP_LOGE(TAG, "display rotation=save_failed");
+    return false;
+  }
+  rotated_ = enabled;
+  ESP_LOGI(TAG, "display rotation=%s", rotated_ ? "on" : "off");
   return true;
 }
 
@@ -428,7 +443,7 @@ void DomovoiRuntime::apply_short_press_(uint32_t now_ms) {
     settings_open_ = true;
     settings_selection_ = 0;
   } else {
-    settings_selection_ = static_cast<uint8_t>((settings_selection_ + 1) % 4);
+    settings_selection_ = static_cast<uint8_t>((settings_selection_ + 1) % 5);
   }
   settings_last_activity_ms_ = now_ms;
 }
@@ -443,10 +458,13 @@ void DomovoiRuntime::activate_settings_item_(uint32_t now_ms) {
       set_status_led_enabled(!status_led_enabled_);
       break;
     case 2:
+      set_rotated(!rotated_);
+      break;
+    case 3:
       close_settings_();
       identity_initialize("button", "", "");
       break;
-    case 3:
+    case 4:
       close_settings_();
       break;
   }
@@ -687,9 +705,10 @@ void DomovoiRuntime::drain_lab_fixed() {
 void DomovoiRuntime::log_device_status() const {
   const std::string a59 = identity_.valid() ? node_id_text_(identity_.a59_node_id) : "------";
   const std::string pump = identity_.valid() ? node_id_text_(identity_.pump_node_id) : "------";
-  ESP_LOGI(TAG, "DEVICE_STATUS mode=%s identity=%s a59=%s pump=%s language=%s status_led=%s radio_ready=%s radio_busy=%s",
+  ESP_LOGI(TAG, "DEVICE_STATUS mode=%s identity=%s a59=%s pump=%s language=%s status_led=%s radio_ready=%s radio_busy=%s rotated=%s",
            mode_name(), identity_state_name(), a59.c_str(), pump.c_str(), display_language_name(),
-           status_led_enabled_ ? "on" : "off", radio_ready() ? "true" : "false", radio_busy() ? "true" : "false");
+           status_led_enabled_ ? "on" : "off", radio_ready() ? "true" : "false", radio_busy() ? "true" : "false",
+           rotated_ ? "on" : "off");
 }
 
 }  // namespace esphome::home_io_control::alfea
